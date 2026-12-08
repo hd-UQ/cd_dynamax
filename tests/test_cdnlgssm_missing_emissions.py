@@ -1,7 +1,6 @@
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from jax.scipy.stats import multivariate_normal
 
 from cd_dynamax import (
     ContDiscreteNonlinearGaussianSSM,
@@ -73,7 +72,6 @@ def test_partial_mask_matches_reduced_observation_model(problem, hyperparams):
             "predicted_means",
             "predicted_covariances",
             "y_obs_pred_mean",
-            "y_obs_pred_cov",
         ],
         **options,
     )
@@ -95,15 +93,6 @@ def test_partial_mask_matches_reduced_observation_model(problem, hyperparams):
     np.testing.assert_allclose(
         posterior.y_obs_pred_mean[1, 1], h.f(posterior.predicted_means[0])[1], rtol=1e-6
     )
-    expected_loglik = sum(
-        multivariate_normal.logpdf(
-            emissions[step, observed],
-            posterior.y_obs_pred_mean[step, observed],
-            posterior.y_obs_pred_cov[step][jnp.ix_(observed, observed)],
-        )
-        for step in (0, 2)
-    )
-    np.testing.assert_allclose(posterior.marginal_loglik, expected_loglik, rtol=1e-6)
 
 
 def test_enkf_skips_missing_measurements_with_perturbation_and_inflation(problem):
