@@ -24,7 +24,29 @@ from cd_dynamax.dynamax.utils.distributions import mniw_posterior_update, niw_po
 from cd_dynamax.dynamax.utils.utils import pytree_stack, psd_solve
 
 class SLDS(SSM):
-    
+    r"""Switching linear dynamical system with discrete regime $m_t$,
+    continuous state $z_t$, emissions $y_t$ and optional inputs $u_t$,
+    for $t = 0, \dots, T-1$:
+
+    $$m_0 \sim \mathrm{Cat}(\pi), \qquad m_{t+1} \mid m_t \sim \mathrm{Cat}(A_{m_t})$$
+    $$z_0 \mid m_0 \sim N(\mu_{m_0}, \Sigma_{m_0})$$
+    $$z_{t+1} = F_{m_{t+1}} z_t + B_{m_{t+1}} u_t + b_{m_{t+1}} + q_t, \quad q_t \sim N(0, Q_{m_{t+1}})$$
+    $$y_t = H_{m_t} z_t + D_{m_t} u_t + d_{m_t} + r_t, \quad r_t \sim N(0, R_{m_t})$$
+
+    where $\pi$ is `initial_distribution`, $A_{m}$ is row $m$ of
+    `transition_matrix`, and $\mu_m$, $\Sigma_m$ are `initial_mean[m]`,
+    `initial_cov[m]`.
+
+    The input $u_t$ (row `t` of `inputs`) is applied at time $t$: it enters the
+    emission $y_t$ and the transition from $z_t$ to $z_{t+1}$. This is the
+    standard discrete-time control form, matches a zero-order-hold
+    discretization, and is the convention of `lgssm_filter`. The last row of
+    `inputs` only enters the last emission.
+
+    Note: `LinearGaussianSSM.sample` (`lgssm_joint_sample`) uses the other
+    convention, $z_t = F z_{t-1} + B u_t + b$, so the two samplers produce
+    different trajectories for the same non-zero inputs.
+    """
 
     def __init__(
         self,
@@ -94,7 +116,8 @@ class SLDS(SSM):
             params: model parameters $\theta$
             key: random number generator
             num_timesteps: number of timesteps $T$
-            inputs: inputs $u_{1:T}$
+            inputs: `inputs[t]` drives the observation at row `t` and, when
+                present, the transition from row `t` to row `t + 1`.
 
         Returns:
             latent states and emissions
@@ -105,12 +128,16 @@ class SLDS(SSM):
 
 
         def _step(prev_states, args):
-            key, inpt = args
+            key, transition_input, observation_input = args
             key0, key1, key2 = jr.split(key, 3)
             dstate, cstate = prev_states
             dstate = jr.choice(key0, jnp.arange(self.num_states), p = params.discrete.transition_matrix[dstate,:])
-            cstate = self.transition_distribution(params, dstate, cstate, inpt).sample(seed=key2)
-            emission = self.emission_distribution(params, dstate, cstate, inpt).sample(seed=key1)
+            cstate = self.transition_distribution(
+                params, dstate, cstate, transition_input
+            ).sample(seed=key2)
+            emission = self.emission_distribution(
+                params, dstate, cstate, observation_input
+            ).sample(seed=key1)
             return (dstate, cstate), (dstate, cstate, emission)
 
         # Sample the initial state
@@ -122,8 +149,13 @@ class SLDS(SSM):
 
         # Sample the remaining emissions and states
         next_keys = jr.split(key, num_timesteps - 1)
-        next_inputs = tree_map(lambda x: x[1:], inputs)
-        _, (next_dstates, next_cstates, next_emissions) = lax.scan(_step, (initial_dstate, initial_cstate), (next_keys, next_inputs))
+        transition_inputs = tree_map(lambda x: x[:-1], inputs)
+        observation_inputs = tree_map(lambda x: x[1:], inputs)
+        _, (next_dstates, next_cstates, next_emissions) = lax.scan(
+            _step,
+            (initial_dstate, initial_cstate),
+            (next_keys, transition_inputs, observation_inputs),
+        )
 
         # Concatenate the initial state and emission with the following ones
         expand_and_cat = lambda x0, x1T: jnp.concatenate((jnp.expand_dims(x0, 0), x1T))
