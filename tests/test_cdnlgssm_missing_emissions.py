@@ -79,10 +79,13 @@ def test_partial_mask_matches_reduced_observation_model(problem, hyperparams):
         reduced_params, emissions[:, observed], emission_mask=timestep_mask, **options
     )
 
-    for field in ("filtered_means", "filtered_covariances", "marginal_loglik"):
+    for field in ("filtered_means", "filtered_covariances"):
         np.testing.assert_allclose(
             getattr(posterior, field), getattr(reference, field), rtol=1e-5, atol=1e-6
         )
+    np.testing.assert_allclose(
+        posterior.marginal_loglik, reference.marginal_loglik, rtol=1e-6
+    )
     np.testing.assert_allclose(
         posterior.filtered_means[1], posterior.predicted_means[0]
     )
