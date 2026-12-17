@@ -49,6 +49,7 @@ from ..utils.diffrax_utils import diffeqsolve
 
 # Debug utilities
 from ..utils.debug_utils import psd
+from ..utils.gaussian_emissions import mask_emission_covariance, normalize_emission_mask
 
 tfb = tfp.bijectors
 
@@ -418,19 +419,9 @@ def cdlgssm_filter(
     validate_filtered_posterior_output_fields(
         "cdlgssm_filter", output_fields, CDLGSSM_FILTER_OUTPUT_FIELDS
     )
+    emission_mask = normalize_emission_mask(emissions, emission_mask)
     if emission_mask is None:
         emission_mask = jnp.ones_like(emissions, dtype=bool)
-    else:
-        emission_mask = jnp.asarray(emission_mask, dtype=bool)
-        if emission_mask.shape == (len(emissions),):
-            emission_mask = emission_mask[:, None]
-        if emission_mask.shape not in ((len(emissions), 1), emissions.shape):
-            raise ValueError(
-                "emission_mask must have shape (num_timesteps,), "
-                "(num_timesteps, 1), or match emissions; "
-                f"got {emission_mask.shape}."
-            )
-        emission_mask = jnp.broadcast_to(emission_mask, emissions.shape)
 
     # Figure out timestamps, as vectors to scan over
     # t_emissions is of shape num_timesteps \times 1
@@ -490,10 +481,9 @@ def cdlgssm_filter(
         # are scored as \log N(0; 0, 1/2\pi) = 0, and no special ll correction is needed.
         masked_y = jnp.where(mask, y, 0.0)
         M = jnp.diag(mask.astype(H.dtype))
-        identity = jnp.eye(len(mask), dtype=H.dtype)
         R_full = jnp.diag(R) if R.ndim == 1 else R
         masked_H, masked_D, masked_d = M @ H, M @ D, M @ d
-        masked_R = M @ R_full @ M + (identity - M) / (2.0 * jnp.pi)
+        masked_R = mask_emission_covariance(R_full, mask)
 
         masked_y_pred_mean, masked_y_pred_cov = _emission_predicted_moments(
             pred_mean, pred_cov, masked_H, masked_D, masked_d, u, warn=warn

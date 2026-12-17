@@ -574,6 +574,7 @@ class ContDiscreteNonlinearGaussianSSM(SSM):
         inputs: Optional[Float[Array, "ntime input_dim"]] = None,
         key: PRNGKey = jr.PRNGKey(0),
         warn: bool = True,
+        emission_mask: Optional[Array] = None,
     ) -> Scalar:
         r"""Compute the marginal log-likelihood of a sequence of emissions under the CD-NLGSSM model,
         Args:
@@ -583,6 +584,8 @@ class ContDiscreteNonlinearGaussianSSM(SSM):
             filter_hyperparams: Hyperparameters for the filtering algorithm.
             inputs: Optional input sequence.
             key: Random number generator key.
+            emission_mask: optional Boolean mask of observed emissions, as in
+                `cdnlgssm_filter`.
         Returns:
             Marginal log-likelihood of the emissions, $\log p(y_{1:T})$.
         """
@@ -596,6 +599,7 @@ class ContDiscreteNonlinearGaussianSSM(SSM):
             inputs=inputs,
             key=key,
             warn=warn,
+            emission_mask=emission_mask,
         )
         return filtered_posterior.marginal_loglik
 
@@ -626,6 +630,7 @@ class ContDiscreteNonlinearGaussianSSM(SSM):
         diffeqsolve_kwargs: Optional[dict] = {},
         extra_filter_kwargs: Optional[dict] = {},
         warn: bool = True,
+        emission_mask: Optional[Array] = None,
     ):
         """A high-level filtering interface, to compute the filtered posterior distribution over states.
 
@@ -671,6 +676,8 @@ class ContDiscreteNonlinearGaussianSSM(SSM):
             filter_kwargs: Extra kwargs specific to the chosen filter
                 (e.g., {"emission_order": "zeroth"} for EKF).
             warn: whether to issue warnings (e.g., about PSD issues)
+            emission_mask: optional Boolean mask of observed emissions, as in
+                `cdnlgssm_filter`.
         """
 
         # Build filter hyperparameters, using the provided settings
@@ -699,6 +706,7 @@ class ContDiscreteNonlinearGaussianSSM(SSM):
             output_fields=output_fields,
             key=key,
             warn=warn,
+            emission_mask=emission_mask,
         )
 
     # High-level, user-friendly interface combining filtering and forecasting steps
@@ -724,6 +732,7 @@ class ContDiscreteNonlinearGaussianSSM(SSM):
         diffeqsolve_kwargs: Optional[dict] = {},
         extra_filter_kwargs: Optional[dict] = {},
         warn: bool = True,
+        emission_mask_filter: Optional[Array] = None,
     ):
         r"""A high-level interface combining filtering and forecasting steps.
             It computes the filtered posterior distributions over states,
@@ -753,6 +762,8 @@ class ContDiscreteNonlinearGaussianSSM(SSM):
             filter_kwargs: Extra kwargs specific to the chosen filter
                 (e.g., {"emission_order": "zeroth"} for EKF).
             warn: whether to issue warnings (e.g., about PSD issues)
+            emission_mask_filter: optional Boolean mask of `emissions_filter`,
+                as in `cdnlgssm_filter`.
 
         Returns:
             filtered: filtering posterior over states
@@ -787,6 +798,7 @@ class ContDiscreteNonlinearGaussianSSM(SSM):
             num_iter=filter_num_iter,
             key=key_filter,
             warn=warn,
+            emission_mask=emission_mask_filter,
         )
 
         # Initialize forecast with last filtered state
@@ -1065,6 +1077,7 @@ def cdnlgssm_filter(
     output_fields: Optional[List[str]] = None,
     key: PRNGKey = jr.PRNGKey(0),
     warn: bool = True,
+    emission_mask: Optional[Array] = None,
 ) -> PosteriorGSSMFiltered:
     r"""Run an continuous-discrete nonlinear filter
         to produce the marginal likelihood and filtered state estimates.
@@ -1098,6 +1111,11 @@ def cdnlgssm_filter(
             Unsupported fields for the chosen filter raise a `ValueError`.
         key: random key (e.g., for EnKF).
         warn: whether to issue warnings during filtering.
+        emission_mask: optional Boolean mask with shape `(num_timesteps,)`,
+            `(num_timesteps, 1)`, or `emissions.shape`. `True` means observed.
+            Masked entries may contain NaN. A fully missing time step advances
+            the dynamics without conditioning or contributing to the likelihood.
+            Predictive emission outputs retain all coordinates.
 
     Returns:
         post: filtered posterior object.
@@ -1115,6 +1133,7 @@ def cdnlgssm_filter(
         "filter_hyperparams": filter_hyperparams,
         "inputs": inputs,
         "warn": warn,
+        "emission_mask": emission_mask,
     }
 
     # Include output_fields if provided
@@ -1155,6 +1174,7 @@ def cdnlgssm_smoother(
     ],
     key: PRNGKey = jr.PRNGKey(0),
     warn: bool = True,
+    emission_mask: Optional[Array] = None,
 ) -> PosteriorGSSMFiltered:
     r"""Run an continuous-discrete nonlinear smoother
         to produce the marginal likelihood and smoothed state estimates.
@@ -1176,6 +1196,8 @@ def cdnlgssm_smoother(
             `"smoothed_covariances"` (default)
             `"marginal_loglik"` (default)
         key: random key (e.g., for EnKS).
+        emission_mask: optional Boolean mask of observed emissions, as in
+            `cdnlgssm_filter`.
         warn: whether to issue warnings during smoothing (e.g., PSD issues).
 
     Returns:
@@ -1192,6 +1214,7 @@ def cdnlgssm_smoother(
             inputs=inputs,
             num_iter=num_iter,
             warn=warn,
+            emission_mask=emission_mask,
         )
     elif isinstance(filter_hyperparams, EnKFHyperParams):
         raise ValueError("EnKS not implemented yet")

@@ -39,6 +39,11 @@ from ..utils.diffrax_utils import diffeqsolve
 
 # Debugging utilities
 from ..utils.debug_utils import psd, lax_scan
+from ..utils.gaussian_emissions import (
+    gaussian_emission_log_prob,
+    mask_emission_covariance,
+    normalize_emission_mask,
+)
 
 tfb = tfp.bijectors
 
@@ -196,6 +201,23 @@ def _predict(
     return x_pred
 
 
+def _sample_observation_noise(key, cov, num_particles, mask=None):
+    """Draw Gaussian noise for the noisy coordinates used by this ensemble."""
+    noisy = jnp.diag(cov) != 0
+    if mask is not None:
+        noisy = noisy & mask
+
+    # Pad excluded coordinates for the Cholesky factorization, then discard their draws.
+    sampling_cov = mask_emission_covariance(cov, noisy)
+    noise = jr.multivariate_normal(
+        key,
+        mean=jnp.zeros(noisy.shape, dtype=sampling_cov.dtype),
+        cov=sampling_cov,
+        shape=(num_particles,),
+    )
+    return jnp.where(noisy, noise, 0)
+
+
 # Condition on a new observation, under EnKF approximations
 def _condition_on(
     key,
@@ -208,6 +230,7 @@ def _condition_on(
     perturb_measurements=True,
     inflation_delta=None,
     warn: bool = True,
+    mask=None,
 ):
     """Condition a Gaussian potential on a new observation
         using Ensemble Kalman Filter approximations.
@@ -224,6 +247,7 @@ def _condition_on(
         inflation_delta: inflation factor for ensemble spread. If `None`,
             inflation is disabled.
         warn: whether to warn about PSD issues.
+        mask: optional Boolean mask of observed coordinates at this time.
 
     Returns:
         ll (float): log-likelihood of observation
@@ -264,21 +288,20 @@ def _condition_on(
 
     # Observation-predictive ensemble obtained by adding observation noise.
     key_obs_pred, key_assim = jr.split(key)
-    y_obs_ens_pred = y_ensemble + jr.multivariate_normal(
-        key=key_obs_pred,
-        mean=jnp.zeros_like(y_pred_mean),
-        cov=R,
-        shape=(n_particles,),
+    y_obs_ens_pred = y_ensemble + _sample_observation_noise(
+        key_obs_pred, R, n_particles
     )
 
     # Compute log-likelihood of observation based on Gaussian distribution,
     # using predicted mean and covariance
-    ll_step = MVN(y_pred_mean, y_pred_cov + R).log_prob(y)
+    ll_step = gaussian_emission_log_prob(y, y_pred_mean, y_pred_cov + R, mask)
 
     # === Inflate ensemble for assimilation if requested ===
     if inflation_delta is not None:
         x_mean = jnp.mean(x, axis=0)
         x_inflated = x_mean + (1.0 + inflation_delta) * (x - x_mean)
+        if mask is not None:
+            x_inflated = jnp.where(jnp.any(mask), x_inflated, x)
         # re-propagate inflated ensemble through emission fn for assimilation
         y_ensemble_infl = vmap(h, in_axes=(0, None, None))(x_inflated, u_s, t)
         y_pred_mean_infl = jnp.mean(y_ensemble_infl, axis=0)
@@ -312,22 +335,29 @@ def _condition_on(
     ) / (n_particles - 1)
 
     S = y_pred_cov_infl + R
+    if mask is not None:
+        S = mask_emission_covariance(S, mask)
+        cross_cov = jnp.where(mask, cross_cov, 0)
+        y = jnp.where(mask, y, 0)
     K = psd_solve(S, cross_cov.T).T
 
     # make perturbed ensemble
     if perturb_measurements:
-        # Add noise to the ensemble
-        y_data_perturbed = jr.multivariate_normal(
-            key=key_assim, mean=y, cov=R, shape=(n_particles,)
+        y_data_perturbed = y + _sample_observation_noise(
+            key_assim, R, n_particles, mask
         )
     else:
         y_data_perturbed = y
 
     # Updated the particles
-    x_cond = x_inflated + (K @ (y_data_perturbed - y_ensemble_infl).T).T
+    ensemble_innovation = y_data_perturbed - y_ensemble_infl
+    innovation = y - y_pred_mean
+    if mask is not None:
+        ensemble_innovation = jnp.where(mask, ensemble_innovation, 0)
+        innovation = jnp.where(mask, innovation, 0)
+    x_cond = x_inflated + (K @ ensemble_innovation.T).T
 
     # --- Diagnostics ---
-    innovation = y - y_pred_mean
     nis = innovation @ jnp.linalg.solve(S, innovation)  # normalized innovation squared
     eigvals_S = jnp.linalg.eigvalsh(S)
     min_eig_S = jnp.min(eigvals_S)
@@ -368,6 +398,7 @@ def ensemble_kalman_filter(
     ],
     key: PRNGKey = jr.PRNGKey(0),
     warn: bool = True,
+    emission_mask: Optional[Array] = None,
 ) -> PosteriorGSSMFiltered:
     r"""Run a ensemble Kalman filter
         to produce the marginal likelihood and filtered state estimates.
@@ -410,8 +441,15 @@ def ensemble_kalman_filter(
             For data scoring, use `y_obs_pred_mean`, `y_obs_pred_cov`, and
             `marginal_loglik`, which are computed from the raw, non-inflated
             predictive moments.
+            With a mask, `innovation` and `K` are zero for missing coordinates,
+            and `S` pads the observed covariance with independent variances
+            of `1 / (2 * pi)` for missing coordinates.
         key: random generator key.
         warn: whether to warn about PSD issues.
+        emission_mask: optional Boolean mask of observed emissions with shape
+            `(num_timesteps,)`, `(num_timesteps, 1)`, or `emissions.shape`.
+            Masked entries may contain NaN. Predictive emission outputs retain all coordinates.
+            All-missing time steps skip assimilation and ensemble inflation.
 
     Returns:
         filtered_posterior: posterior object.
@@ -421,6 +459,7 @@ def ensemble_kalman_filter(
     validate_filtered_posterior_output_fields(
         "ensemble_kalman_filter", output_fields, ENKF_FILTER_OUTPUT_FIELDS
     )
+    emission_mask = normalize_emission_mask(emissions, emission_mask)
 
     # Figure out timestamps, as vectors to scan over
     # t_emissions is of shape num_timesteps \times 1
@@ -463,6 +502,7 @@ def ensemble_kalman_filter(
         # Get parameters and inputs for time t0
         u = inputs[t0_idx]
         y = emissions[t0_idx]
+        mask = None if emission_mask is None else emission_mask[t0_idx]
         R = params.emissions.emission_cov.f(None, u, t0)
 
         # Condition on this emission
@@ -477,6 +517,7 @@ def ensemble_kalman_filter(
             filter_hyperparams.perturb_measurements,
             filter_hyperparams.inflation_delta,
             warn=warn,
+            mask=mask,
         )
         # Filtered ensemble
         filtered_x_ens = cond_dict["x_cond"]

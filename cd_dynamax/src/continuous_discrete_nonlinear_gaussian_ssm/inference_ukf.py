@@ -11,9 +11,6 @@ from typing import NamedTuple, Optional, List, Tuple
 # Distributions, compatible with JAX, from TensorFlow Probability
 import tensorflow_probability.substrates.jax as tfp
 import tensorflow_probability.substrates.jax.distributions as tfd
-from tensorflow_probability.substrates.jax.distributions import (
-    MultivariateNormalFullCovariance as MVN,
-)
 
 # Dynamax shared code
 from cd_dynamax.dynamax.utils.utils import psd_solve
@@ -37,6 +34,11 @@ from ..utils.diffrax_utils import diffeqsolve
 
 # Debugging utilities
 from ..utils.debug_utils import psd, lax_scan
+from ..utils.gaussian_emissions import (
+    gaussian_emission_log_prob,
+    mask_emission_covariance,
+    normalize_emission_mask,
+)
 
 tfb = tfp.bijectors
 
@@ -311,7 +313,9 @@ def _emission_predicted_moments(m, P, h, lamb, w_mean, w_cov, u, t, warn: bool =
     return y_pred_mean, y_pred_cov, pred_cross
 
 
-def _condition_on(m, P, h, R, lamb, w_mean, w_cov, u, y, t, warn: bool = True):
+def _condition_on(
+    m, P, h, R, lamb, w_mean, w_cov, u, y, t, warn: bool = True, mask=None
+):
     r"""Condition a Gaussian potential on a new observation,
         using additive UKF approximations.
 
@@ -327,6 +331,7 @@ def _condition_on(m, P, h, R, lamb, w_mean, w_cov, u, y, t, warn: bool = True):
         y (D_obs,): observation.black
         t (): time-instant of conditioning
         warn: whether to issue warnings (e.g., about PSD issues)
+        mask: optional Boolean mask of observed coordinates at this time.
 
     Returns:
         ll (float): log-likelihood of observation
@@ -346,13 +351,20 @@ def _condition_on(m, P, h, R, lamb, w_mean, w_cov, u, y, t, warn: bool = True):
 
     # Compute log-likelihood of observation based on Gaussian distribution,
     # using predicted mean and covariance
-    ll = MVN(y_obs_pred_mean, y_obs_pred_cov).log_prob(y)
+    ll = gaussian_emission_log_prob(y, y_obs_pred_mean, y_obs_pred_cov, mask)
+
+    innovation = y - y_pred_mean
+    S = y_obs_pred_cov
+    if mask is not None:
+        innovation = jnp.where(mask, innovation, 0)
+        pred_cross = jnp.where(mask, pred_cross, 0)
+        S = mask_emission_covariance(S, mask)
 
     # UKF gain
-    K = psd_solve(y_obs_pred_cov, pred_cross.T).T
+    K = psd_solve(S, pred_cross.T).T
     # Compute UKF filtered mean and covariance
-    m_cond = m + K @ (y - y_pred_mean)
-    P_cond = psd(P - K @ y_obs_pred_cov @ K.T, warn=warn)
+    m_cond = m + K @ innovation
+    P_cond = psd(P - K @ S @ K.T, warn=warn)
     # Return log-likelihood, filtered mean/covariance, and predictive emission moments
     return ll, m_cond, P_cond, y_pred_mean, y_pred_cov, y_obs_pred_mean, y_obs_pred_cov
 
@@ -371,6 +383,7 @@ def unscented_kalman_filter(
         "predicted_covariances",
     ],
     warn: bool = True,
+    emission_mask: Optional[Array] = None,
 ) -> PosteriorGSSMFiltered:
     r"""Run a unscented Kalman filter
         to produce the marginal likelihood and filtered state estimates.
@@ -396,6 +409,9 @@ def unscented_kalman_filter(
             `"y_obs_pred_mean"`
             `"y_obs_pred_cov"`
         warn: whether to issue warnings (e.g., about PSD issues)
+        emission_mask: optional Boolean mask of observed emissions with shape
+            `(num_timesteps,)`, `(num_timesteps, 1)`, or `emissions.shape`.
+            Masked entries may contain NaN. Predictive emission outputs retain all coordinates.
 
     Returns:
         filtered_posterior: posterior object.
@@ -404,6 +420,7 @@ def unscented_kalman_filter(
     validate_filtered_posterior_output_fields(
         "unscented_kalman_filter", output_fields, UKF_FILTER_OUTPUT_FIELDS
     )
+    emission_mask = normalize_emission_mask(emissions, emission_mask)
 
     # Figure out timestamps, as vectors to scan over
     # t_emissions is of shape num_timesteps \times 1
@@ -453,6 +470,7 @@ def unscented_kalman_filter(
         # Get parameters and inputs for time t0
         u = inputs[t0_idx]
         y = emissions[t0_idx]
+        mask = None if emission_mask is None else emission_mask[t0_idx]
         R = params.emissions.emission_cov.f(None, u, t0)
 
         # Condition on this emission
@@ -465,7 +483,18 @@ def unscented_kalman_filter(
             y_obs_pred_mean,
             y_obs_pred_cov,
         ) = _condition_on(
-            pred_mean, pred_cov, h, R, lamb, w_mean, w_cov, u, y, t0, warn=warn
+            pred_mean,
+            pred_cov,
+            h,
+            R,
+            lamb,
+            w_mean,
+            w_cov,
+            u,
+            y,
+            t0,
+            warn=warn,
+            mask=mask,
         )
 
         # Update the log likelihood

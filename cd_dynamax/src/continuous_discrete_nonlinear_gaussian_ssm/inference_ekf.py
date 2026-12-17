@@ -40,6 +40,11 @@ from ..utils.diffrax_utils import diffeqsolve
 
 # Debugging utilities
 from ..utils.debug_utils import psd, lax_scan
+from ..utils.gaussian_emissions import (
+    gaussian_emission_log_prob,
+    mask_emission_covariance,
+    normalize_emission_mask,
+)
 
 tfb = tfp.bijectors
 
@@ -226,7 +231,7 @@ def _predict(
 
 # Condition on a new observation, under EKF approximations
 def _condition_on(
-    m, P, h, H, R, u, y, t, num_iter, filter_hyperparams, warn: bool = True
+    m, P, h, H, R, u, y, t, num_iter, filter_hyperparams, warn: bool = True, mask=None
 ):
     r"""Condition a Gaussian potential on a new observation.
         where the update of m and P are computed based on
@@ -256,11 +261,15 @@ def _condition_on(
         y (D_obs,): observation.
         t () : time instant to condition on
         num_iter (int): number of re-linearizations around posterior for update step.
+        mask: optional Boolean mask of observed coordinates at this time.
 
      Returns:
         mu_cond (D_hid,): filtered mean.
         Sigma_cond (D_hid,D_hid): filtered covariance.
     """
+
+    if mask is not None:
+        R = mask_emission_covariance(R, mask)
 
     # Define one step of EKF-linearization
     def _step(carry, _):
@@ -269,6 +278,10 @@ def _condition_on(
 
         # Evaluate Jacobian at prior mean, inputs and time
         H_x = H(prior_mean, u, t)
+        innovation = y - h(prior_mean, u, t)
+        if mask is not None:
+            H_x = jnp.where(mask[:, None], H_x, 0)
+            innovation = jnp.where(mask, innovation, 0)
         # Compute EKF update matrix S
         S = psd(R + H_x @ prior_cov @ H_x.T, warn=warn)
         # Compute Kalman gain K
@@ -276,7 +289,7 @@ def _condition_on(
 
         # Compute posterior mean and covariance
         posterior_cov = psd(prior_cov - K @ S @ K.T, warn=warn)
-        posterior_mean = prior_mean + K @ (y - h(prior_mean, u, t))
+        posterior_mean = prior_mean + K @ innovation
         # Return
         return (posterior_mean, posterior_cov), None
 
@@ -313,6 +326,7 @@ def extended_kalman_filter(
         "predicted_covariances",
     ],
     warn: bool = True,
+    emission_mask: Optional[Array] = None,
 ) -> PosteriorGSSMFiltered:
     r"""Run an (iterated) extended Kalman filter
         to produce the marginal likelihood and filtered state estimates.
@@ -343,6 +357,9 @@ def extended_kalman_filter(
             `"y_obs_pred_mean"`
             `"y_obs_pred_cov"`
         warn: whether to issue warnings during filtering (e.g., PSD issues).
+        emission_mask: optional Boolean mask of observed emissions with shape
+            `(num_timesteps,)`, `(num_timesteps, 1)`, or `emissions.shape`.
+            Masked entries may contain NaN. Predictive emission outputs retain all coordinates.
 
     Returns:
         filtered_posterior: posterior object.
@@ -353,6 +370,7 @@ def extended_kalman_filter(
     validate_filtered_posterior_output_fields(
         "extended_kalman_filter", output_fields, EKF_FILTER_OUTPUT_FIELDS
     )
+    emission_mask = normalize_emission_mask(emissions, emission_mask)
 
     # Figure out timestamps, as vectors to scan over
     # t_emissions is of shape num_timesteps \times 1
@@ -397,6 +415,7 @@ def extended_kalman_filter(
         # Get parameters and inputs for time t0
         u = inputs[t0_idx]
         y = emissions[t0_idx]
+        mask = None if emission_mask is None else emission_mask[t0_idx]
         R = params.emissions.emission_cov.f(None, u, t0)
 
         y_pred_mean, y_pred_cov = _emission_predicted_moments(
@@ -406,7 +425,9 @@ def extended_kalman_filter(
         y_obs_pred_cov = psd(y_pred_cov + R, warn=warn)
 
         # Log likelihood increment under the Gaussianized predictive emission model.
-        ll += MVN(y_obs_pred_mean, y_obs_pred_cov).log_prob(jnp.atleast_1d(y))
+        ll += gaussian_emission_log_prob(
+            jnp.atleast_1d(y), y_obs_pred_mean, y_obs_pred_cov, mask
+        )
 
         # Condition on this emission
         filtered_mean, filtered_cov = _condition_on(
@@ -421,6 +442,7 @@ def extended_kalman_filter(
             num_iter,
             filter_hyperparams,
             warn=warn,
+            mask=mask,
         )
 
         # Predict the next state based on EKF approximations
@@ -479,6 +501,7 @@ def iterated_extended_kalman_filter(
         "predicted_covariances",
     ],
     warn: bool = True,
+    emission_mask: Optional[Array] = None,
 ) -> PosteriorGSSMFiltered:
     r"""Run an iterated extended Kalman filter
         to produce the marginal likelihood and filtered state estimates.
@@ -508,6 +531,8 @@ def iterated_extended_kalman_filter(
             `"y_obs_pred_mean"`
             `"y_obs_pred_cov"`
         warn: whether to issue warnings during filtering (e.g., PSD issues).
+        emission_mask: optional Boolean mask of observed emissions, as in
+            `extended_kalman_filter`.
     Returns:
         post: posterior object.
 
@@ -523,6 +548,7 @@ def iterated_extended_kalman_filter(
         num_iter,
         output_fields,
         warn=warn,
+        emission_mask=emission_mask,
     )
     return filtered_posterior
 
@@ -650,6 +676,7 @@ def extended_kalman_smoother(
     filtered_posterior: Optional[PosteriorGSSMFiltered] = None,
     inputs: Optional[Float[Array, "ntime input_dim"]] = None,
     warn: bool = True,
+    emission_mask: Optional[Array] = None,
 ) -> PosteriorGSSMSmoothed:
     r"""Run forward-filtering, backward-smoother based on extended Kalman equations,
         to produce the smoothed state estimates.
@@ -666,6 +693,8 @@ def extended_kalman_smoother(
         filtered_posterior: optional output from filtering step.
         inputs: optional array of inputs.
         warn: whether to issue warnings during smoothing (e.g., PSD issues).
+        emission_mask: optional Boolean mask of observed emissions, used when
+            computing the filtered posterior.
 
     Returns:
         post: posterior object.
@@ -697,6 +726,7 @@ def extended_kalman_smoother(
             filter_hyperparams=filter_hyperparams,
             inputs=inputs,
             warn=warn,
+            emission_mask=emission_mask,
         )
     # Extract filtered sufficient statistics
     ll = filtered_posterior.marginal_loglik
@@ -760,6 +790,7 @@ def iterated_extended_kalman_smoother(
     num_iter: int = 2,
     inputs: Optional[Float[Array, "ntime input_dim"]] = None,
     warn: bool = True,
+    emission_mask: Optional[Array] = None,
 ) -> PosteriorGSSMSmoothed:
     r"""Run an iterated extended Kalman smoother (IEKS).
 
@@ -774,6 +805,8 @@ def iterated_extended_kalman_smoother(
         num_iter: number of linearizations around posterior for update step (default 2).
         inputs: optional array of inputs.
         warn: whether to issue warnings during smoothing (e.g., PSD issues).
+        emission_mask: optional Boolean mask of observed emissions, as in
+            `extended_kalman_filter`.
 
     Returns:
         post: posterior object.
@@ -799,7 +832,14 @@ def iterated_extended_kalman_smoother(
         "WARNING: We are not running iterated_EKF, until we figure out how to scan over _steps with different input-output carry variables"
     )
     smoothed_posterior = extended_kalman_smoother(
-        params, emissions, filter_hyperparams, t_emissions, None, inputs, warn=warn
+        params,
+        emissions,
+        filter_hyperparams,
+        t_emissions,
+        None,
+        inputs,
+        warn=warn,
+        emission_mask=emission_mask,
     )
 
     return smoothed_posterior
