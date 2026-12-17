@@ -201,6 +201,23 @@ def _predict(
     return x_pred
 
 
+def _sample_observation_noise(key, cov, num_particles, mask=None):
+    """Draw Gaussian noise for the noisy coordinates used by this ensemble."""
+    noisy = jnp.diag(cov) != 0
+    if mask is not None:
+        noisy = noisy & mask
+
+    # Pad excluded coordinates for the Cholesky factorization, then discard their draws.
+    sampling_cov = mask_emission_covariance(cov, noisy)
+    noise = jr.multivariate_normal(
+        key,
+        mean=jnp.zeros(noisy.shape, dtype=sampling_cov.dtype),
+        cov=sampling_cov,
+        shape=(num_particles,),
+    )
+    return jnp.where(noisy, noise, 0)
+
+
 # Condition on a new observation, under EnKF approximations
 def _condition_on(
     key,
@@ -271,11 +288,8 @@ def _condition_on(
 
     # Observation-predictive ensemble obtained by adding observation noise.
     key_obs_pred, key_assim = jr.split(key)
-    y_obs_ens_pred = y_ensemble + jr.multivariate_normal(
-        key=key_obs_pred,
-        mean=jnp.zeros_like(y_pred_mean),
-        cov=R,
-        shape=(n_particles,),
+    y_obs_ens_pred = y_ensemble + _sample_observation_noise(
+        key_obs_pred, R, n_particles
     )
 
     # Compute log-likelihood of observation based on Gaussian distribution,
@@ -329,9 +343,8 @@ def _condition_on(
 
     # make perturbed ensemble
     if perturb_measurements:
-        # Projecting these draws onto observed coordinates keeps their marginal noise covariance.
-        y_data_perturbed = jr.multivariate_normal(
-            key=key_assim, mean=y, cov=R, shape=(n_particles,)
+        y_data_perturbed = y + _sample_observation_noise(
+            key_assim, R, n_particles, mask
         )
     else:
         y_data_perturbed = y

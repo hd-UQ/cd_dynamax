@@ -129,6 +129,43 @@ def test_enkf_skips_missing_measurements_with_perturbation_and_inflation(problem
     np.testing.assert_allclose(all_observed.marginal_loglik, unmasked.marginal_loglik)
 
 
+def test_enkf_ignores_missing_noiseless_sensor():
+    model = ContDiscreteNonlinearGaussianSSM(state_dim=1, emission_dim=2)
+    params, _ = model.initialize()
+    params = params._replace(
+        emissions=params.emissions._replace(
+            emission_function=LearnableLinear(
+                weights=jnp.ones((2, 1)), bias=jnp.zeros(2)
+            ),
+            emission_cov=LearnableMatrix(jnp.diag(jnp.array([0.0, 0.8]))),
+        )
+    )
+
+    posterior = cdnlgssm_filter(
+        params,
+        emissions=jnp.array([[jnp.nan, 0.3]]),
+        t_emissions=jnp.array([[0.0]]),
+        emission_mask=jnp.array([[False, True]]),
+        filter_hyperparams=EnKFHyperParams(N_particles=12, perturb_measurements=True),
+        output_fields=[
+            "filtered_means",
+            "filtered_covariances",
+            "y_ens_pred",
+            "y_obs_ens_pred",
+        ],
+        warn=False,
+    )
+
+    assert jnp.isfinite(posterior.marginal_loglik)
+    assert jnp.all(jnp.isfinite(posterior.filtered_means))
+    assert jnp.all(jnp.isfinite(posterior.filtered_covariances))
+    assert jnp.all(jnp.isfinite(posterior.y_obs_ens_pred))
+    np.testing.assert_array_equal(
+        posterior.y_obs_ens_pred[..., 0], posterior.y_ens_pred[..., 0]
+    )
+    assert jnp.any(posterior.y_obs_ens_pred[..., 1] != posterior.y_ens_pred[..., 1])
+
+
 def test_model_methods_forward_emission_mask(problem):
     model, params, times, emissions = problem
     emissions = jnp.full_like(emissions, jnp.nan)
