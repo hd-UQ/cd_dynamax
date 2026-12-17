@@ -72,6 +72,10 @@ def make_one_regime_slds_params(lgssm_params):
 def test_one_regime_slds_matches_lgssm_with_inputs(filter_fn):
     lgssm_model, lgssm_params = init_lgssm_model()
     inputs = jnp.array([[1.0], [-0.5], [0.0], [0.5], [-1.0], [0.0], [1.0], [-0.5]])
+    # LinearGaussianSSM.sample uses z_t = F z_{t-1} + B u_t, unlike the
+    # z_{t+1} = F z_t + B u_t convention shared by lgssm_filter and the RBPFs.
+    # This does not affect the check: both filters see the same emissions and
+    # use the same convention. See the SLDS docstring for the full convention.
     _, emissions = lgssm_model.sample(
         lgssm_params, jr.PRNGKey(0), NUM_TIMESTEPS, inputs=inputs
     )

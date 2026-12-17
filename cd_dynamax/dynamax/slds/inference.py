@@ -187,7 +187,14 @@ def _condition_on(state, mu_pred, Sigma_pred, params, u, y, emission_mask):
 def _conditional_kalman_step(
     state, mu, Sigma, params, transition_input, observation_input, y, emission_mask
 ):
-    """Predict and update a Gaussian after transitioning to this regime."""
+    """Predict and update a Gaussian after transitioning to this regime.
+
+    `transition_input` is u_{t-1}, which drives the transition from z_{t-1}
+    to z_t; `observation_input` is u_t, which drives the emission y_t.
+    When vmapped, only `state`, `mu` and `Sigma` are batched; the other five
+    arguments are shared, so keep the `in_axes` tuples in `rbpfilter` and
+    `rbpfilter_optimal` in sync with this signature.
+    """
     F = params.dynamics_weights[state]
     b = params.dynamics_bias[state]
     B = params.dynamics_input_weights[state]
